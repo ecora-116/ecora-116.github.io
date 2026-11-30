@@ -43,6 +43,10 @@ button { cursor: pointer; }
   background: linear-gradient(180deg, rgba(0,0,0,.45) 0, transparent 18%, transparent 60%, rgba(0,0,0,.35) 100%);
 }
 #debug { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 3; pointer-events: none; }
+#fx { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 9; pointer-events: none; }
+.step { margin: 0 0 2px; font-size: 12px; font-weight: 800; letter-spacing: .12em; color: var(--green); }
+.manual { margin-top: 10px; }
+.fxrow .btn { padding: 10px 4px; font-size: 14px; margin-top: 0; }
 
 /* Barra superior */
 .top {
@@ -136,6 +140,7 @@ button { cursor: pointer; }
   <div class="shade"></div>
   <canvas id="debug"></canvas>
   <canvas id="crop" width="224" height="224" hidden></canvas>
+  <canvas id="fx" aria-hidden="true"></canvas>
 
   <header class="top">
     <a class="pill" href="index.html">← RAV</a>
@@ -181,6 +186,7 @@ const CONFIG = {
   SCRIPT_URL: "https://script.google.com/macros/s/AKfycbz28oW8ic4iomKXCYPQ2XBXL5c_rwYW8ZHi0iL6apFqsItBJlhXuBQ7_2RfuPZlo5Qt/exec",
   STORAGE_KEY: "ecora.web.v3",      // misma sesión que la página principal
   MODEL_KEY: "ecora.tm.model",      // enlace del modelo de Teachable Machine
+  JSQR_URL: "https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js",
   BIN_ID: "ECORA-PROTOTIPO",        // código del bote con el que se guardan los puntos
   TF_URL: "https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js",
   MOBILENET_URL: "https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.1/dist/mobilenet.min.js",
@@ -193,6 +199,13 @@ const CONFIG = {
   MIN_THROW: 0.75,       // seguridad mínima para "Tirando"
   THROW_HITS: 2,         // revisiones seguidas viendo "Tirando" para sumar los puntos solos
   LOST_MS: 1200,         // si deja de verlo este tiempo, quita la flecha
+  MIN_MAT: 0.80,         // seguridad mínima del modelo RAV para dar un material por visto
+  MIN_MAT_GENERAL: 0.22, // lo mismo con la IA general (es más aproximada)
+  MAT_HITS: 3,           // revisiones seguidas viendo el objeto para darlo por "en tu mano"
+  MIN_HOLD_MS: 800,      // tiene que haberse visto al menos este tiempo antes de tirarlo
+  GONE_MS: 700,          // si deja de verse este tiempo, se cuenta como tirado
+  MAX_HOLD_MS: 10000,    // si lo tienes en la mano más que esto, se reinicia
+  COOLDOWN_MS: 5000,     // pausa después de una tirada
 };
 
 /* Clases de la IA general (ImageNet) que cuentan como bote de basura */
@@ -202,9 +215,21 @@ const TM_BIN_WORDS = /bote|basura|contenedor|cesto|bin|trash/;
 /* Nombres de clase del modelo RAV que cuentan como "están tirando basura" */
 const TM_THROW_WORDS = /tir|deposit|echa|arroj|throw/;
 
+/* Materiales que la cámara reconoce.
+   tm      = cómo se llama la clase en el modelo RAV (Teachable Machine)
+   general = qué clases de la IA general (ImageNet) se parecen */
+const MATERIALS = [
+  { id: "PET", label: "PET", tm: /^pet$|plast|botella/, general: (n) => /bottle|jug/.test(n) },
+  { id: "Aluminio", label: "aluminio", tm: /alumin|lata/, general: (n) => (/(^|\s)can(\s|$)|\btin\b|milk can/.test(n) && !/opener/.test(n)) },
+  { id: "Carton", label: "cartón", tm: /carton|papel|caja|brik/, general: (n) => /carton|packet|cardboard|crate|paper|envelope|box/.test(n) },
+];
+const labelOf = (id) => (MATERIALS.find((m) => m.id === id) || { label: "residuo" }).label;
+
 const $ = (id) => document.getElementById(id);
 
-let phase = "loading";    // loading | searching | paused | done | error
+let currentBin = "";      // bote identificado con el QR
+let qrDetector = null, qrBusy = false;
+let phase = "loading";    // loading | qr | searching | paused | done | error
 let ai = null;            // { kind: "general" | "ecora", net, binIndex? }
 let cameraReady = false;
 let loopTimer = null;
@@ -217,6 +242,10 @@ let seenOnce = false;
 let box = null;           // posición suavizada del bote en el video {cx, cy, s}
 let lastTiles = [];
 let busy = false;
+let holding = false;      // ya vio un residuo en tu mano
+let matHits = 0;          // revisiones seguidas viendo un residuo
+let holdStart = 0, lastMatSeen = 0, cooldownUntil = 0;
+let lastMat = "";         // último material visto (PET, Aluminio o Carton)
 
 /* ---------- Utilidades ---------- */
 function loadScript(url) {
@@ -267,7 +296,7 @@ async function startCamera() {
     video.srcObject = stream;
     try { await video.play(); } catch { /* algunos navegadores lo inician solos */ }
     cameraReady = true;
-  } catch {
+  } catch (e) {
     showNoCam("No pudimos abrir la cámara. Toca el candado junto a la dirección y permite la cámara.");
   }
 }
@@ -295,8 +324,13 @@ async function loadAI() {
       const labels = meta.labels || [];
       const throwIndex = labels.findIndex((l) => TM_THROW_WORDS.test(norm(l)));
       const binIndex = labels.findIndex((l, i) => i !== throwIndex && TM_BIN_WORDS.test(norm(l)));
-      if (binIndex < 0) throw new Error("El modelo no tiene una clase llamada Bote");
-      ai = { kind: "ecora", net, binIndex, binLabel: labels[binIndex], throwIndex, throwLabel: labels[throwIndex] };
+      const mats = {};   // índice de clase -> PET | Aluminio | Carton
+      labels.forEach((l, i) => {
+        const m = i !== throwIndex && i !== binIndex && MATERIALS.find((x) => x.tm.test(norm(l)));
+        if (m) mats[i] = m.id;
+      });
+      if (binIndex < 0 && !Object.keys(mats).length) throw new Error("El modelo no tiene clases de material ni de bote");
+      ai = { kind: "ecora", net, binIndex, binLabel: labels[binIndex], throwIndex, throwLabel: labels[throwIndex], mats };
     } catch {
       ai = null;
     }
@@ -314,7 +348,7 @@ async function loadAI() {
     : ai.modelFailed ? "MODELO RAV NO CARGÓ" : "IA GENERAL EN VIVO";
 }
 
-/** ¿Qué tan seguro está de que hay un bote en esta imagen? (0 a 1) */
+/** Qué ve la IA en esta imagen: bote (0 a 1), "tirando" (0 a 1) y cada material (0 a 1). */
 async function scoreCrop(canvas) {
   if (ai.kind === "ecora") {
     const tf = window.tf;
@@ -325,16 +359,21 @@ async function scoreCrop(canvas) {
     const probs = await out.data();
     out.dispose();
     const thr = ai.throwIndex >= 0 ? probs[ai.throwIndex] || 0 : 0;
+    const mat = {};
+    Object.entries(ai.mats || {}).forEach(([i, id]) => { mat[id] = Math.max(mat[id] || 0, probs[i] || 0); });
     // Si están tirando basura, el bote también está ahí
-    return { bin: Math.min(1, (probs[ai.binIndex] || 0) + thr), thr };
+    const bin = ai.binIndex >= 0 ? Math.min(1, (probs[ai.binIndex] || 0) + thr) : 0;
+    return { bin, thr, mat };
   }
   const preds = await ai.net.classify(canvas, 10);
   let total = 0;
+  const mat = {};
   preds.forEach((p) => {
     const name = p.className.toLowerCase();
     if (GENERAL_BIN_WORDS.some((w) => name.includes(w))) total += p.probability;
+    MATERIALS.forEach((m) => { if (m.general(name)) mat[m.id] = (mat[m.id] || 0) + p.probability; });
   });
-  return { bin: Math.min(total, 1), thr: 0 };   // la IA general no sabe si están tirando basura
+  return { bin: Math.min(total, 1), thr: 0, mat };   // la IA general no sabe si están tirando basura
 }
 
 /* ---------- Buscar el bote: revisar la imagen por pedazos ---------- */
@@ -381,6 +420,7 @@ async function scanFrame() {
     const r = await scoreCrop(canvas);
     t.score = r.bin;
     t.thr = r.thr;
+    t.mat = r.mat;
   }
   lastTiles = tiles;
   return { area, tiles };
@@ -409,13 +449,18 @@ function locate(tiles) {
 function startLoop() {
   clearTimeout(loopTimer);
   const tick = async () => {
+    if (phase === "qr" && !qrBusy) {
+      qrBusy = true;
+      try { const code = await readQr(); if (code) onQrFound(code); } catch { /* sigue buscando */ }
+      qrBusy = false;
+    }
     if (phase === "searching" && !analyzing) {
       analyzing = true;
       try {
         const frame = await scanFrame();
         if (frame) {
-          const found = locate(frame.tiles);
-          updateFound(found, frame.area);
+          if (!materialOnly()) updateFound(locate(frame.tiles), frame.area);
+          else $("live").hidden = false;
           checkThrow(frame.tiles);
           if (debugOn) drawDebug(frame.area, frame.tiles);
         }
@@ -474,18 +519,89 @@ function updateFound(found, area) {
   }
 }
 
-/* ---------- ¿Ya tiraron la basura? (clase "Tirando" del modelo RAV) ---------- */
+/* ---------- ¿Ya tiraron la basura? ----------
+   Con la clase "Tirando" del modelo RAV, la IA ve la acción directo.
+   Con clases de material (PET, Aluminio, Carton) funciona así:
+   1. La cámara ve el residuo en tu mano unos instantes.
+   2. Luego el residuo desaparece de la imagen: lo tiraste.
+   3. Se cuenta la tirada y se dan los puntos.
+   (Más adelante, el bote confirmará con sus sensores. Ver confirmarConBote.) */
+const materialOnly = () => true;   // el bote lo identifica el QR; la IA se dedica al residuo
+
 function checkThrow(tiles) {
-  if (!ai || ai.kind !== "ecora" || ai.throwIndex < 0 || phase !== "searching") return;
-  const best = Math.max(...tiles.map((t) => t.thr || 0));
-  if (best < CONFIG.MIN_THROW) { throwHits = 0; return; }
-  throwHits += 1;
-  $("live").textContent = "Tirando basura " + Math.round(best * 100) + "%";
-  if (throwHits >= CONFIG.THROW_HITS && !busy) {
-    seenOnce = true;
-    if (navigator.vibrate) navigator.vibrate(120);
-    registerPoints(true);
+  if (!ai || phase !== "searching") return;
+  if (ai.kind === "ecora" && ai.throwIndex >= 0) {
+    const best = Math.max(...tiles.map((t) => t.thr || 0));
+    if (best < CONFIG.MIN_THROW) { throwHits = 0; return; }
+    throwHits += 1;
+    $("live").textContent = "Tirando basura " + Math.round(best * 100) + "%";
+    if (throwHits >= CONFIG.THROW_HITS && !busy) {
+      seenOnce = true;
+      if (navigator.vibrate) navigator.vibrate(120);
+      playRandomFx(lastMat);
+      registerPoints(true);
+    }
+    return;
   }
+  trackMaterial(tiles);
+}
+
+function bestMaterial(tiles) {
+  const min = ai.kind === "ecora" ? CONFIG.MIN_MAT : CONFIG.MIN_MAT_GENERAL;
+  let id = "", score = 0;
+  tiles.forEach((t) => Object.entries(t.mat || {}).forEach(([k, v]) => { if (v > score) { score = v; id = k; } }));
+  return { id, score, seen: score >= min };
+}
+
+function trackMaterial(tiles) {
+  const now = Date.now();
+  if (now < cooldownUntil || busy) return;
+  const m = bestMaterial(tiles);
+  const live = $("live");
+  live.hidden = false;
+
+  if (!holding) {
+    if (m.seen) {
+      matHits += 1;
+      live.textContent = "Veo " + labelOf(m.id) + " " + Math.round(m.score * 100) + "%";
+      if (matHits >= CONFIG.MAT_HITS) {
+        holding = true; holdStart = now; lastMatSeen = now; lastMat = m.id;
+        if (!seenOnce) { seenOnce = true; if (navigator.vibrate) navigator.vibrate(60); showSearching(); }
+      }
+    } else {
+      matHits = 0;
+      if (materialOnly()) live.textContent = "Muestra tu residuo a la cámara";
+    }
+    return;
+  }
+
+  if (m.seen) {
+    lastMatSeen = now; lastMat = m.id;
+    live.textContent = "Veo " + labelOf(m.id) + " · tíralo al bote";
+  }
+  if (now - lastMatSeen >= CONFIG.GONE_MS) {
+    // El residuo ya no está en la imagen
+    if (lastMatSeen - holdStart >= CONFIG.MIN_HOLD_MS) thrown(); else resetThrow();
+    return;
+  }
+  if (now - holdStart > CONFIG.MAX_HOLD_MS) { resetThrow(); live.textContent = "Muéstralo otra vez"; }
+}
+
+function resetThrow() { holding = false; matHits = 0; holdStart = 0; lastMatSeen = 0; }
+
+/* FUTURO: el bote (sensores infrarrojos) confirmará aquí que algo entró y que fue en el bote correcto.
+   Mientras el bote no exista, la cámara sola da los puntos. */
+async function confirmarConBote(/* material */) { return true; }
+
+async function thrown() {
+  const mat = lastMat;
+  resetThrow();
+  lastMat = mat;
+  cooldownUntil = Date.now() + CONFIG.COOLDOWN_MS;
+  if (!(await confirmarConBote(mat))) return;
+  if (navigator.vibrate) navigator.vibrate(120);
+  playRandomFx(mat);
+  registerPoints(true);
 }
 
 function drawDebug(area, tiles) {
@@ -528,23 +644,94 @@ function showLoading() {
 }
 
 function showSearching() {
+  if (!currentBin) { showQr(); return; }
   phase = "searching";
+  const mOnly = materialOnly();
   const hint = !ai ? ""
     : ai.kind === "ecora" && ai.throwIndex >= 0 ? "Usando nuestro modelo RAV: cuando vea que tiras la basura, suma tus puntos solo."
-    : ai.kind === "ecora" ? "Usando nuestro modelo RAV."
-    : ai.modelFailed ? "Su modelo no cargó (revisen el enlace en ⚙ y que tenga la clase Bote). Mientras, uso la IA general."
-    : "Usando la IA general. Para que reconozca su bote prototipo, entrenen el modelo RAV (⚙).";
-  $("sheet").innerHTML = seenOnce ? `
-      <h2>¡Ahí está el bote!</h2>
-      <p class="ok">Sigue la flecha y tira tu basura.</p>
+    : ai.kind === "ecora" ? "Usando nuestro modelo RAV: reconoce PET, aluminio y cartón."
+    : ai.modelFailed ? "Su modelo no cargó (revisen el enlace en ⚙). Mientras, uso la IA general, que es más aproximada."
+    : "Usando la IA general (aproximada). Para reconocer PET, aluminio y cartón bien, entrenen el modelo RAV (⚙).";
+  const mat = holding || lastMat ? labelOf(lastMat) : "residuo";
+  const title = seenOnce ? (mOnly ? "¡Ya te veo!" : "¡Ahí está el bote!") : (mOnly ? "Muestra tu residuo" : "Busca el bote");
+  const body = seenOnce
+    ? (mOnly ? `<p class="ok">Ahora tira tu ${mat} al bote.</p>` : `<p class="ok">Sigue la flecha y tira tu basura.</p>`)
+    : (mOnly
+      ? "<p>Pon en la cámara una botella (PET), una lata (aluminio) o un cartón, y tíralo al bote. Cuando lo vea desaparecer, suma tus puntos.</p>"
+      : "<p>Mueve el celular despacio. Cuando la IA lo encuentre, una flecha te lo va a señalar.</p>");
+  $("sheet").innerHTML = `
+      <p class="step">PASO 2 · Bote ${currentBin} ✓</p>
+      <h2>${title}</h2>
+      ${body}
       <p>${hint}</p>
-      <button class="btn" type="button" id="doneBtn">Ya lo tiré +20</button>`
-    : `
-      <h2>Busca el bote</h2>
-      <p>Mueve el celular despacio. Cuando la IA lo encuentre, una flecha te lo va a señalar.</p>
-      <p>${hint}</p>
-      <button class="btn" type="button" id="doneBtn" disabled>Ya lo tiré +20</button>`;
+      <button class="btn" type="button" id="doneBtn" ${seenOnce ? "" : "disabled"}>Ya lo tiré +20</button>
+      <button class="btn secondary" type="button" id="otherBinBtn">Cambiar de bote</button>`;
   $("doneBtn").addEventListener("click", registerPoints);
+  $("otherBinBtn").addEventListener("click", () => { currentBin = ""; seenOnce = false; resetThrow(); showQr(); });
+}
+
+/* ---------- PASO 1: identificar el bote con su QR (misma cámara) ---------- */
+const BIN_PATTERN = /^[A-Za-z0-9_-]{3,40}$/;
+function parseBinId(raw) {
+  const text = String(raw || "").trim();
+  let candidate = text;
+  try {
+    const url = new URL(text);
+    candidate = url.searchParams.get("bote") || url.pathname.split("/").filter(Boolean).pop() || "";
+  } catch { /* no es un enlace: se usa el texto tal cual */ }
+  return BIN_PATTERN.test(candidate) ? candidate : "";
+}
+
+async function readQr() {
+  const video = $("video");
+  if (video.readyState < 2 || !video.videoWidth) return null;
+  if (qrDetector === null) {
+    qrDetector = "BarcodeDetector" in window ? new BarcodeDetector({ formats: ["qr_code"] }) : false;
+    if (!qrDetector) await loadScript(CONFIG.JSQR_URL).catch(() => {});
+  }
+  if (qrDetector) {
+    const codes = await qrDetector.detect(video);
+    return codes.length ? codes[0].rawValue : null;
+  }
+  if (!window.jsQR) return null;
+  const c = $("crop"), ctx = c.getContext("2d", { willReadFrequently: true });
+  const w = 480, h = Math.round(480 * video.videoHeight / video.videoWidth);
+  const tmp = document.createElement("canvas"); tmp.width = w; tmp.height = h;
+  const tctx = tmp.getContext("2d", { willReadFrequently: true });
+  tctx.drawImage(video, 0, 0, w, h);
+  const img = tctx.getImageData(0, 0, w, h);
+  const code = window.jsQR(img.data, w, h, { inversionAttempts: "dontInvert" });
+  return code ? code.data : null;
+}
+
+function onQrFound(text) {
+  const bin = parseBinId(text);
+  if (!bin) { $("live").hidden = false; $("live").textContent = "Ese QR no es de un bote de RAV"; return; }
+  setBin(bin);
+}
+function setBin(bin) {
+  currentBin = bin; seenOnce = false; lastMat = ""; resetThrow(); cooldownUntil = 0;
+  if (navigator.vibrate) navigator.vibrate(80);
+  showSearching();
+}
+
+function showQr() {
+  phase = "qr";
+  $("marker").hidden = true;
+  $("live").hidden = false; $("live").textContent = "Apunta al QR del bote";
+  $("sheet").innerHTML = `
+      <p class="step">PASO 1</p>
+      <h2>Escanea el QR del bote</h2>
+      <p>Apunta la cámara al código QR pegado en el bote. Cuando lo lea, tira tu basura en esa misma pantalla.</p>
+      <form class="manual" id="binForm" autocomplete="off">
+        <label for="binInput">¿No lo lee? Escribe el código del bote</label>
+        <div class="row"><input class="field" id="binInput" maxlength="40" placeholder="Ej. ECORA-001"><button class="btn" type="submit">Listo</button></div>
+      </form>`;
+  $("binForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const bin = parseBinId($("binInput").value);
+    if (bin) setBin(bin); else { $("live").textContent = "Escribe un código válido, ej. ECORA-001"; }
+  });
 }
 
 function showResult(title, text, linkToAccount) {
@@ -556,8 +743,10 @@ function showResult(title, text, linkToAccount) {
     <h2>${title}</h2>
     <p>${text}</p>
     ${linkToAccount ? '<a class="btn secondary" href="index.html#cuenta">Ir a mi cuenta</a>' : ""}
-    <button class="btn" type="button" id="againBtn">Seguir buscando</button>`;
-  $("againBtn").addEventListener("click", () => { seenOnce = false; hits = 0; throwHits = 0; box = null; showSearching(); });
+    <button class="btn" type="button" id="againBtn">Tirar otro residuo</button>
+    <button class="btn secondary" type="button" id="newBinBtn">Cambiar de bote</button>`;
+  $("newBinBtn").addEventListener("click", () => { currentBin = ""; seenOnce = false; resetThrow(); showQr(); });
+  $("againBtn").addEventListener("click", () => { seenOnce = false; hits = 0; throwHits = 0; box = null; lastMat = ""; resetThrow(); showSearching(); });
 }
 
 function showError(text) {
@@ -573,19 +762,27 @@ function showSettings() {
   const saved = storageGet(CONFIG.MODEL_KEY);
   const before = phase;
   if (phase === "searching") phase = "paused";
-  const current = ai && ai.kind === "ecora" ? `modelo RAV (clase "${ai.binLabel}")` : "IA general (MobileNet)";
+  const current = ai && ai.kind === "ecora" ? "modelo RAV" : "IA general (MobileNet)";
   $("sheet").innerHTML = `
     <h2>Modelo de IA</h2>
     <p>Ahora: <strong>${current}</strong></p>
     <label for="modelInput">Enlace del modelo de Teachable Machine</label>
     <input class="field" id="modelInput" placeholder="https://teachablemachine.withgoogle.com/models/…">
-    <p id="modelNote">Debe tener una clase llamada <strong>Bote</strong> y otra llamada <strong>Nada</strong>.</p>
+    <p id="modelNote">Para reconocer materiales, el modelo debe tener las clases <strong>PET</strong>, <strong>Aluminio</strong>, <strong>Carton</strong> y <strong>Nada</strong>.</p>
     <div class="row">
       <button class="btn secondary" type="button" id="generalBtn">Usar IA general</button>
       <button class="btn" type="button" id="saveModelBtn">Guardar</button>
     </div>
+    <label>Probar las animaciones</label>
+    <div class="row fxrow">
+      <button class="btn secondary" type="button" data-fx="0">Hojas</button>
+      <button class="btn secondary" type="button" data-fx="1">Ondas</button>
+      <button class="btn secondary" type="button" data-fx="2">Planeta</button>
+      <button class="btn secondary" type="button" data-fx="3">Árbol</button>
+    </div>
     <button class="btn secondary" type="button" id="closeBtn">Cerrar</button>`;
   $("modelInput").value = saved;
+  document.querySelectorAll("[data-fx]").forEach((b) => b.addEventListener("click", () => playFx(Number(b.dataset.fx), ["PET", "Aluminio", "Carton"][Math.floor(Math.random() * 3)])));
   $("saveModelBtn").addEventListener("click", () => {
     const url = normalizeModelUrl($("modelInput").value);
     if (!url) {
@@ -598,7 +795,7 @@ function showSettings() {
   $("generalBtn").addEventListener("click", () => { storageSet(CONFIG.MODEL_KEY, ""); location.reload(); });
   $("closeBtn").addEventListener("click", () => {
     if (before === "loading") showLoading();
-    else if (before === "done") showResult("Listo", "Puedes seguir buscando el bote.");
+    else if (before === "done") showResult("Listo", "Puedes seguir tirando residuos.");
     else showSearching();
   });
 }
@@ -624,6 +821,7 @@ function getToken() {
 
 async function registerPoints(auto) {
   if (busy || !seenOnce) return;
+  if (auto !== true) playRandomFx(lastMat);   // al tocar el botón también hay animación
   auto = auto === true;   // true cuando la IA vio que tiraste la basura
   const token = getToken();
   if (!token) {
@@ -640,7 +838,7 @@ async function registerPoints(auto) {
     const res = await fetch(CONFIG.SCRIPT_URL, {
       method: "POST",
       headers: { "Content-Type": "text/plain;charset=utf-8" },
-      body: JSON.stringify({ action: "registrar", token, bote: CONFIG.BIN_ID }),
+      body: JSON.stringify({ action: "registrar", token, bote: currentBin || CONFIG.BIN_ID }),
       signal: controller.signal,
     }).then((r) => r.json());
 
@@ -649,7 +847,7 @@ async function registerPoints(auto) {
     } else if (res.ok) {
       popPoints("+" + (res.puntos || 20));
       showResult("¡+" + (res.puntos || 20) + " puntos!",
-        (auto ? "La IA vio que tiraste tu basura. " : "") + "Ya llevas " + res.saldo + " puntos. Cada acción cuenta.");
+        (auto ? "La IA vio que tiraste " + (lastMat ? "tu " + labelOf(lastMat) : "tu basura") + ". " : "") + "Ya llevas " + res.saldo + " puntos. Cada acción cuenta.");
     } else {
       showResult("Un momento", res.error || "No se pudo registrar. Intenta de nuevo.");
     }
@@ -659,6 +857,159 @@ async function registerPoints(auto) {
     clearTimeout(timer);
     busy = false;
   }
+}
+
+/* ---------- Animación RA aleatoria al tirar ---------- */
+/* Se dibuja encima de lo que ve la cámara. Cada vez sale una distinta. */
+const LEAF = new Path2D("M0 -10C7 -6 7 5 0 10C-7 5-7 -6 0 -10Z");
+const FX_SECONDS = 3.2;
+let fxRaf = 0, fxToken = 0;
+const easeBack = (g) => { const c1 = 1.70158; return 1 + (c1 + 1) * Math.pow(g - 1, 3) + c1 * Math.pow(g - 1, 2); };
+
+function fxStar(ctx, x, y, r) {
+  ctx.beginPath();
+  for (let i = 0; i < 8; i++) { const rr = i % 2 ? r * 0.45 : r, a = i * Math.PI / 4; ctx.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr); }
+  ctx.closePath(); ctx.fill();
+}
+function fxRound(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+
+/* 0. Lluvia de hojas */
+function fxHojas(W, H) {
+  const greens = ["#8bc34a", "#5aa02c", "#2f8f46", "#b6e07a", "#247653"];
+  const ps = Array.from({ length: 44 }, () => ({
+    x: Math.random() * W, d: Math.random() * 1.1, v: 150 + Math.random() * 180, sw: 20 + Math.random() * 40,
+    ph: Math.random() * 6.3, s: 1.3 + Math.random() * 1.6, c: greens[Math.floor(Math.random() * greens.length)], r: (Math.random() - 0.5) * 4,
+  }));
+  return (ctx, t) => ps.forEach((p) => {
+    const tt = t - p.d;
+    if (tt < 0) return;
+    const y = -30 + tt * p.v, x = p.x + Math.sin(tt * 2 + p.ph) * p.sw;
+    if (y > H + 30) return;
+    ctx.save(); ctx.translate(x, y); ctx.rotate(Math.sin(tt * 2 + p.ph) * 0.8 + tt * p.r * 0.3); ctx.scale(p.s, p.s);
+    ctx.fillStyle = p.c; ctx.fill(LEAF);
+    ctx.strokeStyle = "rgba(255,255,255,.55)"; ctx.lineWidth = 0.8; ctx.beginPath(); ctx.moveTo(0, -8); ctx.lineTo(0, 8); ctx.stroke();
+    ctx.restore();
+  });
+}
+
+/* 1. Ondas y destellos */
+function fxOndas(W, H) {
+  const cx = W / 2, cy = H * 0.42, cols = ["#8bc34a", "#ffffff", "#ffd54a", "#b6e07a"];
+  const ps = Array.from({ length: 36 }, (_, i) => ({ a: i / 36 * Math.PI * 2 + Math.random() * 0.3, v: 180 + Math.random() * 260, s: 3 + Math.random() * 5, c: cols[i % 4] }));
+  return (ctx, t) => {
+    for (let k = 0; k < 4; k++) {
+      const tt = t - k * 0.28;
+      if (tt < 0 || tt > 1.6) continue;
+      ctx.strokeStyle = `rgba(139,195,74,${(1 - tt / 1.6) * 0.9})`; ctx.lineWidth = 10 * (1 - tt / 1.6) + 2;
+      ctx.beginPath(); ctx.arc(cx, cy, tt * Math.min(W, H) * 0.55, 0, 7); ctx.stroke();
+    }
+    ps.forEach((p) => {
+      ctx.globalAlpha = Math.max(0, 1 - t / 2.6); ctx.fillStyle = p.c;
+      fxStar(ctx, cx + Math.cos(p.a) * p.v * t, cy + Math.sin(p.a) * p.v * t + 160 * t * t, p.s * 1.8);
+    });
+    ctx.globalAlpha = 1;
+  };
+}
+
+/* 2. Planeta que gira con hojas alrededor */
+function fxPlaneta(W, H) {
+  const cx = W / 2, cy = H * 0.55, R0 = Math.min(W, H) * 0.24;
+  const blobs = [[0, 0.1, 0.5, 0.28], [1.6, -0.35, 0.4, 0.22], [3.1, 0.3, 0.55, 0.3], [4.6, -0.1, 0.4, 0.2]];
+  return (ctx, t) => {
+    const R = Math.max(1, R0 * easeBack(Math.min(1, t / 0.7))), pulse = 1 + 0.04 * Math.sin(t * 6);
+    const gl = ctx.createRadialGradient(cx, cy, R * 0.8, cx, cy, R * 1.7);
+    gl.addColorStop(0, "rgba(139,195,74,.55)"); gl.addColorStop(1, "rgba(139,195,74,0)");
+    ctx.fillStyle = gl; ctx.beginPath(); ctx.arc(cx, cy, R * 1.7 * pulse, 0, 7); ctx.fill();
+    ctx.save(); ctx.beginPath(); ctx.arc(cx, cy, R, 0, 7); ctx.clip();
+    const og = ctx.createRadialGradient(cx - R * 0.3, cy - R * 0.3, R * 0.1, cx, cy, R);
+    og.addColorStop(0, "#5fb4ff"); og.addColorStop(1, "#1d5fb0"); ctx.fillStyle = og; ctx.fillRect(cx - R, cy - R, R * 2, R * 2);
+    blobs.forEach(([lon, lat, w, h]) => {
+      const a = lon + t * 1.2, c = Math.cos(a);
+      if (c <= 0) return;
+      ctx.fillStyle = "#4caf50"; ctx.beginPath(); ctx.ellipse(cx + Math.sin(a) * R * 0.85, cy + lat * R, R * w * c, R * h, 0, 0, 7); ctx.fill();
+    });
+    const sh = ctx.createRadialGradient(cx - R * 0.4, cy - R * 0.4, R * 0.2, cx, cy, R * 1.05);
+    sh.addColorStop(0, "rgba(255,255,255,.28)"); sh.addColorStop(0.6, "rgba(0,0,0,0)"); sh.addColorStop(1, "rgba(0,0,0,.35)");
+    ctx.fillStyle = sh; ctx.fillRect(cx - R, cy - R, R * 2, R * 2);
+    ctx.restore();
+    for (let i = 0; i < 5; i++) {
+      const a = t * 2.2 + i * 1.256;
+      ctx.save(); ctx.translate(cx + Math.cos(a) * R * 1.35, cy + Math.sin(a) * R * 0.42 - R * 0.1); ctx.rotate(a); ctx.scale(1.8, 1.8);
+      ctx.fillStyle = "#b6e07a"; ctx.fill(LEAF); ctx.restore();
+    }
+  };
+}
+
+/* 3. Un árbol que crece */
+function fxArbol(W, H) {
+  const bx = W / 2, by = H * 0.84, L0 = Math.min(W, H) * 0.24;
+  const rnd = (n) => { const x = Math.sin(n * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); };
+  const greens = ["#8bc34a", "#5aa02c", "#2f8f46", "#b6e07a"];
+  return (ctx, t) => {
+    const p = Math.min(1, t / 1.8);
+    ctx.fillStyle = "#3f8f3a"; ctx.beginPath(); ctx.ellipse(bx, by + 6, L0 * 1.1 * Math.min(1, p * 3), L0 * 0.14, 0, 0, 7); ctx.fill();
+    const grow = (x, y, len, ang, d, id) => {
+      const f = Math.max(0, Math.min(1, p * 6.5 - d));
+      if (f <= 0) return;
+      const x2 = x + Math.sin(ang) * len * f, y2 = y - Math.cos(ang) * len * f;
+      ctx.strokeStyle = "#6d4c2a"; ctx.lineCap = "round"; ctx.lineWidth = Math.max(2, (6 - d) * L0 / 50);
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x2, y2); ctx.stroke();
+      if (d >= 4) {
+        const r = L0 * 0.17 * f;
+        ctx.fillStyle = greens[Math.floor(rnd(id) * 4)]; ctx.globalAlpha = 0.92;
+        ctx.beginPath(); ctx.arc(x2, y2, r, 0, 7); ctx.fill(); ctx.globalAlpha = 1;
+      }
+      if (f >= 1 && d < 5) {
+        grow(x2, y2, len * 0.74, ang - 0.5 - rnd(id * 2) * 0.35, d + 1, id * 2);
+        grow(x2, y2, len * 0.74, ang + 0.5 + rnd(id * 2 + 1) * 0.35, d + 1, id * 2 + 1);
+      }
+    };
+    grow(bx, by, L0, 0, 0, 1);
+  };
+}
+
+const FX = [fxHojas, fxOndas, fxPlaneta, fxArbol];
+
+/* Cartel "+20" con el material, igual en todas las animaciones */
+function fxBadge(ctx, W, H, t, material) {
+  const a = Math.min(1, t / 0.25) * Math.min(1, Math.max(0, (FX_SECONDS - t) / 0.5));
+  if (a <= 0) return;
+  const s = easeBack(Math.min(1, t / 0.45)), h = material ? 112 : 84;
+  ctx.save(); ctx.globalAlpha = a; ctx.translate(W / 2, H * 0.2); ctx.scale(s, s);
+  ctx.fillStyle = "rgba(11,42,32,.85)"; fxRound(ctx, -125, -h / 2, 250, h, 28); ctx.fill();
+  ctx.textAlign = "center"; ctx.fillStyle = "#8bc34a";
+  ctx.font = '900 54px "MiLetra", system-ui, sans-serif'; ctx.fillText("+20", 0, material ? 4 : 18);
+  if (material) { ctx.fillStyle = "#fff"; ctx.font = '700 19px "MiLetra", system-ui, sans-serif'; ctx.fillText(labelOf(material) + " reciclado", 0, 36); }
+  ctx.restore();
+}
+
+function playRandomFx(material) { playFx(Math.floor(Math.random() * FX.length), material); }
+
+function playFx(i, material) {
+  const c = $("fx");
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const W = c.clientWidth, H = c.clientHeight;
+  if (!W || !H) return;
+  c.width = Math.round(W * dpr); c.height = Math.round(H * dpr);
+  const ctx = c.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const token = ++fxToken;
+  cancelAnimationFrame(fxRaf);
+  const draw = FX[i % FX.length](W, H), start = performance.now();
+  const frame = (now) => {
+    if (token !== fxToken) return;
+    const t = (now - start) / 1000;
+    ctx.clearRect(0, 0, W, H);
+    if (t >= FX_SECONDS) return;
+    draw(ctx, t);
+    fxBadge(ctx, W, H, t, material);
+    fxRaf = requestAnimationFrame(frame);
+  };
+  fxRaf = requestAnimationFrame(frame);
 }
 
 /* ---------- Arranque ---------- */
@@ -674,6 +1025,8 @@ async function init() {
     return;
   }
   await camera;
+  const fromLink = parseBinId(new URLSearchParams(location.search).get("bote"));
+  if (fromLink) currentBin = fromLink;
   if (phase === "loading") showSearching();
   startLoop();
 }
