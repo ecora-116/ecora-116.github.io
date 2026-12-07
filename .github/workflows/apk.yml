@@ -37,7 +37,7 @@ jobs:
             "appName": "RAV",
             "webDir": "www",
             "server": {
-              "url": "https://ecora-116.github.io/ecora.02/",
+              "url": "https://ecora-116.github.io/",
               "androidScheme": "https",
               "cleanText": false
             }
