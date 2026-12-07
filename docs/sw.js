@@ -2,8 +2,8 @@
    - Primero pide lo más nuevo a internet (así las actualizaciones llegan solas).
    - Si no hay internet, usa lo último que guardó.
    - Nunca guarda las llamadas al servidor de puntos (Apps Script) ni nada de otros sitios. */
-const VERSION = "rav-v1";
-const BASICOS = ["./", "index.html", "ra.html", "styles.css", "app.js", "soporte.js", "manifest.webmanifest",
+const VERSION = "rav-v2";
+const BASICOS = ["./", "index.html", "ra.html", "styles.css", "app.js", "vistas.js", "extras.js", "soporte.js", "manifest.webmanifest",
   "img/logo.png", "img/icono.png", "img/pwa-192.png", "img/pwa-512.png", "fonts/MiLetra.ttf"];
 
 self.addEventListener("install", (e) => {

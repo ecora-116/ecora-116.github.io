@@ -6,7 +6,7 @@
   <title>RAV (ECORA) | Cada acción cuenta</title>
   <meta name="description" content="RAV (antes ECORA) te ayuda a tirar la basura en su bote y a sumar puntos por hacerlo.">
   <script type="application/ld+json">{"@context":"https://schema.org","@type":"WebSite","name":"RAV","alternateName":["ECORA","ECO-RA","Eco Ra","Realidad Aumentada Verde"],"url":"https://ecora-116.github.io/"}</script>
-  <link rel="stylesheet" href="styles.css?v=20261110">
+  <link rel="stylesheet" href="styles.css?v=20261207">
   <link rel="icon" type="image/png" href="img/icono.png?v=15">
 <link rel="manifest" href="manifest.webmanifest">
 <meta name="theme-color" content="#0e4a22">
@@ -23,6 +23,7 @@
   <div class="nav">
     <a class="logo" href="#inicio" aria-label="RAV, ir al inicio"><img src="img/logo.png?v=15" alt="" width="70" height="46"></a>
     <nav class="links" aria-label="Secciones">
+      <a href="#inicio">Inicio</a>
       <a href="#escanear">Escanear</a>
       <a href="#ranking">Ranking</a>
       <a href="#recompensas">Recompensas</a>
@@ -36,7 +37,7 @@
 <main id="main" class="wrap">
 
   <!-- INICIO -->
-  <section class="hero" id="inicio">
+  <section class="hero" id="inicio" data-view="inicio">
     <div>
       <p class="eyebrow">UNA ACCIÓN A LA VEZ</p>
       <h1>Haz que cada acción cuente.</h1>
@@ -58,7 +59,7 @@
   </section>
 
   <!-- RESUMEN -->
-  <section class="stats" aria-label="Tu avance">
+  <section class="stats" aria-label="Tu avance" data-view="inicio">
     <article class="stat">
       <span class="stat-icon" aria-hidden="true"><img src="img/estrella.png" alt="" width="32" height="32"></span>
       <div>
@@ -83,7 +84,13 @@
   </section>
 
   <!-- CUENTA -->
-  <section class="card account" id="cuenta">
+  <div class="duo" data-view="inicio" id="inicioExtra">
+    <section class="card deco" id="impact"></section>
+    <section class="card deco" id="weekly"></section>
+  </div>
+  <section class="card deco" id="binsCard" data-view="inicio"></section>
+
+  <section class="card account" id="cuenta" data-view="inicio">
     <div id="authOut">
       <div class="account-intro">
         <h2>Entra a tu cuenta</h2>
@@ -120,7 +127,12 @@
     </div>
   </section>
 
-  <div class="duo">
+  <section class="bigscan" id="bigScan" data-view="escanear"></section>
+  <section class="miniStats" id="scanMini" data-view="escanear"></section>
+  <section class="miniSteps" id="scanSteps" data-view="escanear"></section>
+  <section class="card fact deco" id="fact" data-view="escanear"></section>
+
+  <div class="duo" data-view="escanear">
     <!-- ESCANEAR -->
     <section class="card" id="escanear">
       <p class="eyebrow dark">EN EL BOTE</p>
@@ -179,7 +191,7 @@
     </section>
   </div>
 
-  <div class="duo">
+  <div class="solo" data-view="ranking">
     <!-- RANKING -->
     <section class="card" id="ranking">
       <div class="section-head">
@@ -189,20 +201,28 @@
         </div>
         <button class="btn ghost small" type="button" id="refreshRanking">Actualizar</button>
       </div>
+      <div class="podium" id="podium"></div>
+      <div class="myrank" id="myRank"></div>
       <ol class="ranking" id="rankingList"></ol>
       <p class="notice" id="rankingNote"></p>
     </section>
+  </div>
 
+  <section class="card deco groups" id="groups" data-view="ranking"></section>
+
+  <div class="solo" data-view="premios">
+    <section class="card pointsbar" id="pointsBar"></section>
     <!-- RECOMPENSAS -->
     <section class="card" id="recompensas">
       <h2>Recompensas</h2>
       <p class="muted">Canjea tus puntos cuando quieras.</p>
       <div class="rewards" id="rewardList"></div>
     </section>
+    <section class="card" id="badges"></section>
   </div>
 
   <!-- CÓMO FUNCIONA -->
-  <section class="card" id="como">
+  <section class="card" id="como" data-view="inicio">
     <h2>Cómo funciona</h2>
     <p class="muted">Son cuatro pasos y no tardas ni un minuto.</p>
     <ol class="steps">
@@ -231,7 +251,7 @@
 
   <!-- NUESTRAS METAS -->
   <!-- AYUDA / SOPORTE -->
-  <section class="card support" id="ayuda">
+  <section class="card support" id="ayuda" data-view="ayuda">
     <h2>¿Algo no funciona? Te ayudamos</h2>
     <p class="muted">Cuéntanos qué pasó y el equipo de RAV te responde por correo.</p>
     <form id="supportForm" class="auth-form" novalidate>
@@ -254,7 +274,7 @@
     <p class="muted support-mail">También puedes escribirnos directo a <a href="#" class="mailLink">el correo del equipo</a></p>
   </section>
 
-  <section class="why" aria-label="Por qué lo hacemos">
+  <section class="why" aria-label="Por qué lo hacemos" data-view="inicio">
     <article class="card">
       <h3>Menos basura en el piso</h3>
       <p class="muted">Cuando cada quien tira en su lugar, el patio y los pasillos se ven mejor.</p>
@@ -296,5 +316,7 @@
 <script src="soporte.js?v=20261118b"></script>
 <script src="app.js?v=20261110"></script>
 <script src="pwa.js"></script>
+<script src="vistas.js"></script>
+<script src="extras.js"></script>
 </body>
 </html>
