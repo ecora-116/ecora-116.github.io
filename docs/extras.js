@@ -6,6 +6,7 @@
   var $ = function (id) { return document.getElementById(id); };
   var esc = function (v) { return String(v).replace(/[&<>"']/g, function (c) { return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]; }); };
 
+  var MASCOT = '<img class="mascot" src="img/rav-hoja.webp" alt="Hojita, la mascota de RAV" width="120" height="120">';
   var LOCK = '<svg class="lock" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M17 9h-1V7a4 4 0 0 0-8 0v2H7a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-8a2 2 0 0 0-2-2Zm-7-2a2 2 0 0 1 4 0v2h-4V7Z"/></svg>';
   var CROWN = '<svg class="crown" viewBox="0 0 24 24" width="30" height="30" aria-hidden="true"><path fill="#f5b800" d="M3 8l4.5 4L12 5l4.5 7L21 8l-2 11H5L3 8Z"/></svg>';
 
@@ -136,8 +137,8 @@
 
   /* ---------- ESCANEAR ---------- */
   function renderScan() {
-    var big = $("bigScan");
-    if (big) big.innerHTML = '<a class="bigscan-btn" href="ra.html"><span class="ring"></span><span class="ring r2"></span><img src="img/logo.png" alt="" width="150"><strong>Basura en su lugar</strong><small>Toca para abrir la cámara</small></a>' +
+    var big = $("escanear");
+    if (big) big.innerHTML = '<div class="mascot-row">' + MASCOT + '<p class="bubble">' + esc(logged() ? "¡Listo! Toca el botón y apunta al QR del bote." : "¡Hola! Toca el botón y apunta al QR del bote.") + '</p></div>' + '<a class="bigscan-btn" href="ra.html"><span class="ring"></span><span class="ring r2"></span><img src="img/logo.png" alt="" width="150"><strong>Basura en su lugar</strong><small>Toca para abrir la cámara</small></a>' +
       '<img class="float f1" width="40" src="img/botella.png" alt="" aria-hidden="true"><img class="float f2" width="54" src="img/lata.png" alt="" aria-hidden="true"><img class="float f3" width="64" src="img/carton.png" alt="" aria-hidden="true">';
     var mini = $("scanMini");
     if (mini) mini.innerHTML =
@@ -159,7 +160,18 @@
   }
 
   /* ---------- INICIO ---------- */
+  function renderHello() {
+    var el = $("hello");
+    if (!el) return;
+    var nombre = logged() && state.usuario ? String(state.usuario).split(" ")[0] : "";
+    var msg = logged() ?
+      "¡Hola, " + nombre + "! " + (state.escaneos ? "Llevas " + state.escaneos + " depósitos. ¡Sigue así!" : "Haz tu primer depósito y gana 20 puntos.") :
+      "¡Hola! Entra a tu cuenta para guardar tus puntos y subir en el ranking.";
+    el.innerHTML = MASCOT + '<p class="bubble">' + esc(msg) + '</p>';
+  }
+
   function renderHome() {
+    renderHello();
     /* Impacto y reto de la semana necesitan datos del servidor (material y fecha de cada depósito).
        Mientras no existan, esa fila se esconde. */
     var extra = $("inicioExtra");

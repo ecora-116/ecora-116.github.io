@@ -27,7 +27,7 @@
     mostrar(vista);
     var el = document.getElementById(id);
     if (el && id !== vista && id !== "inicio") el.scrollIntoView();
-    else window.scrollTo(0, 0);
+    else { window.scrollTo(0, 0); setTimeout(function () { window.scrollTo(0, 0); }, 60); }
   }
 
   /* Si otro código pide mostrar algo que está en otra pantalla, se cambia de pantalla primero */
